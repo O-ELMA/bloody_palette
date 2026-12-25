@@ -1,0 +1,422 @@
+namespace bloody_palette
+
+priv fn parse_themes(text: str) -> Vec<ThemeEntry> fails { Failure } {
+    let doc = toml.parse(text) catch {
+        toml.Error { .. } => fail Failure { message: "❌ Could not parse embedded config: [themes.toml]" },
+    }
+    let entries = match doc {
+        .Table(entries) => entries,
+        _ => fail Failure { message: "❌ Could not parse embedded config: [themes.toml]" },
+    }
+    let themes: Vec<ThemeEntry> = []
+    for entry in entries {
+        let table = entry.value.clone()
+        let name = match table.get_str("name") {
+            .Some(v) => v,
+            .None => fail Failure { message: "❌ Could not parse embedded config: [themes.toml]" },
+        }
+        let wallpaper_values = match table.get_array("wallpapers") {
+            .Some(v) => v,
+            .None => fail Failure { message: "❌ Could not parse embedded config: [themes.toml]" },
+        }
+        let wallpapers: Vec<str> = []
+        for item in wallpaper_values {
+            match item {
+                .Str { v } => wallpapers.push(v.clone()),
+                _ => fail Failure { message: "❌ Could not parse embedded config: [themes.toml]" },
+            }
+        }
+        themes.push(ThemeEntry {
+            label: entry.key.clone(),
+            theme: Theme { name, wallpapers },
+        })
+    }
+    themes
+}
+
+priv fn parse_app_config(config_value: toml.Value) -> AppConfig fails { Failure } {
+    let paths: Option<Vec<str>> = match config_value.get_array("paths") {
+        .Some(items) => {
+            let out: Vec<str> = []
+            for item in items {
+                match item {
+                    .Str { v } => out.push(v.clone()),
+                    _ => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+                }
+            }
+            .Some(out)
+        }
+        .None => .None,
+    }
+
+    let regex_specs: Option<Vec<RegexSpec>> = match config_value.get_array("regex") {
+        .Some(items) => {
+            let specs: Vec<RegexSpec> = []
+            for item in items {
+                let expression = match item.get_str("expression") {
+                    .Some(v) => v,
+                    .None => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+                }
+                let target = match item.get_str("target") {
+                    .Some(v) => v,
+                    .None => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+                }
+                let key = match item.get_str("key") {
+                    .Some(v) => v,
+                    .None => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+                }
+                specs.push(RegexSpec { expression, target, key })
+            }
+            .Some(specs)
+        }
+        .None => .None,
+    }
+
+    let theme_mapping: Option<Map<str, ThemeMappingType>> = match config_value.get_table("theme_mapping") {
+        .Some(table_value) => {
+            let mapping: Map<str, ThemeMappingType> = Map.new()
+            let entries = match table_value {
+                .Table(entries) => entries,
+                _ => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+            }
+            for entry in entries {
+                let mapped = match entry.value {
+                    .Str { v } => ThemeMappingType.Str(v.clone()),
+                    .Array { items } => {
+                        let values: Vec<str> = []
+                        for item in items {
+                            match item {
+                                .Str { v } => values.push(v.clone()),
+                                _ => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+                            }
+                        }
+                        ThemeMappingType.Arr(values)
+                    }
+                    _ => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+                }
+                mapping.insert(entry.key.clone(), mapped)
+            }
+            .Some(mapping)
+        }
+        .None => .None,
+    }
+
+    let icon_theme = config_value.get_str("icon_theme")
+    AppConfig { paths, regex: regex_specs, theme_mapping, icon_theme }
+}
+
+priv fn parse_apps(text: str) -> Vec<App> fails { Failure } {
+    let doc = toml.parse(text) catch {
+        toml.Error { .. } => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+    }
+    let app_values = match doc.get_array("apps") {
+        .Some(v) => v,
+        .None => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+    }
+    let apps: Vec<App> = []
+    for app_value in app_values {
+        let name = match app_value.get_str("name") {
+            .Some(v) => v,
+            .None => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+        }
+        let config = match app_value.get_table("config") {
+            .Some(v) => parse_app_config(v)?,
+            .None => fail Failure { message: "❌ Could not parse embedded config: [apps.toml]" },
+        }
+        apps.push(App { name, config })
+    }
+    apps
+}
+
+priv fn random_index(n: u64) -> u64 needs { std.sys.Random } fails { Failure } {
+    let bytes = std.sys.Random.bytes(8) catch {
+        std.os.Errno { .. } => fail Failure { message: "❌ Could not pick a random theme." },
+    }
+    let seed: u64 = 0
+    for i in 0..8 {
+        seed = (seed << 8) | bytes[i].to_u64()
+    }
+    let rng = std.rand.seeded(seed)
+    rng.below(n)
+}
+
+priv fn read_line() -> str needs { std.sys.Stdio } fails { Failure } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => fail Failure { message: "❌ Couldn't read from stdin." },
+        }
+        if n == 0 { break }
+        let len = buf.len()
+        if std.bytes.find_byte(buf.view_of(), 0, len, '\n') < len { break }
+    }
+    let len = buf.len()
+    let newline = std.bytes.find_byte(buf.view_of(), 0, len, '\n')
+    let end = if newline < len { newline } else { len }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..end]) catch {
+        std.Malformed { .. } => fail Failure { message: "❌ Input is not valid UTF-8." },
+    }
+    text.trim()
+}
+
+priv fn prompt_user(themes: [ThemeEntry]) -> Theme needs { std.sys.Env, std.sys.Stdio, std.sys.Random } fails { Failure } {
+    let args = std.os.args()
+    if !args.is_empty() {
+        let selected = std.text.join(args, " ").trim()
+        for entry in themes {
+            if entry.label == selected {
+                return entry.theme.clone()
+            }
+        }
+        fail Failure { message: "❌ Couldn't find [$selected] among the available themes" }
+    } else {
+        let lines = ""
+        lines.push("✨ Choose a theme to apply by typing its number:\n")
+        for i in 0..themes.len() {
+            lines.push("${i + 1}. ${themes[i].label}\n")
+        }
+        lines.push("\n(Press Enter without typing to pick randomly)\n")
+        std.sys.Stdio.write_out(lines) catch {
+            std.sys.IoError { .. } => fail Failure { message: "❌ Couldn't write to stdout." },
+        }
+
+        let input = read_line()?
+        let selected_index: u64 = if input.is_empty() {
+            random_index(themes.len())?
+        } else {
+            let index = std.num.parse_u64(input) catch {
+                _ => fail Failure { message: "❌ Please enter a valid number." },
+            }
+            if index == 0 || index > themes.len() {
+                fail Failure { message: "❌ Number should be between 1 and ${themes.len()}." }
+            }
+            index - 1
+        }
+        themes[selected_index].theme.clone()
+    }
+}
+
+priv fn set_wallpapers(wallpapers: [str]) -> () needs { std.sys.Env, std.sys.Process } fails { Failure } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(v) => v,
+        .None => fail Failure { message: "❌ HOME env variable not set" },
+    }
+
+    let cmd = std.sys.command("feh")
+    std.sys.arg(mut cmd, "--bg-fill")
+    std.sys.arg(mut cmd, "-z")
+    for wp in wallpapers {
+        std.sys.arg(mut cmd, std.text.replace(wp, "~", home))
+    }
+
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Failure { message: "❌ Error while executing feh" },
+        std.sys.Nonzero { output } => fail Failure { message: "❌ feh failed: ${output.stderr}" },
+    }
+}
+
+priv fn compile_all(apps: [App]) -> Vec<Vec<CompiledRegex>> fails { Failure } {
+    let all: Vec<Vec<CompiledRegex>> = []
+    for app in apps {
+        let compiled: Vec<CompiledRegex> = []
+        match app.config.regex.clone() {
+            .Some(specs) => {
+                for spec in specs {
+                    let pattern = regex.pike_unicode(spec.expression) catch {
+                        regex.Refused { why, .. } => fail Failure { message: "❌ Failed to compile regex: [${spec.expression}] (${why})" },
+                    }
+                    compiled.push(CompiledRegex { pattern, target: spec.target.clone(), key: spec.key.clone() })
+                }
+            }
+            .None => {}
+        }
+        all.push(compiled)
+    }
+    all
+}
+
+priv fn replace_all_regex(pattern: regex.Pike, content: str, replacement: str) -> str fails { Failure } {
+    let work = pattern.work()
+    let caps = regex.captures_all_bytes(pattern, mut work, content)
+    let out = std.bytes.Bytes.with_capacity(content.len())
+    let hay: [u8] = content
+    let prev: u64 = 0
+    for j in 0..caps.len() {
+        let full = caps.get(j).get(0)
+        if full is .Some(span) {
+            let lo = span.lo
+            let hi = span.hi
+            out.push_bytes(hay[prev..lo])
+            regex.expand_template_into(replacement, hay, caps.get(j), mut out)
+            prev = hi
+        }
+    }
+    out.push_bytes(hay[prev..])
+    out.to_str() catch {
+        std.Malformed { .. } => fail Failure { message: "❌ Couldn't encode rewritten content as UTF-8." },
+    }
+}
+
+priv fn set_apps_theme(theme_name: str, app: App, compiled_regexes: [CompiledRegex]) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Failure } {
+    let user = match std.sys.Env.var("USER") {
+        .Some(v) => v,
+        .None => fail Failure { message: "❌ USER env variable not set" },
+    }
+    let paths = match app.config.paths.clone() {
+        .Some(v) => v,
+        .None => fail Failure { message: "❌ Couldn't find [paths] in the app [${app.name}]" },
+    }
+    if app.config.regex.is_none() {
+        fail Failure { message: "❌ Couldn't find compiled regexes for the app [${app.name}]" }
+    }
+
+    let targets: Vec<str> = match app.config.theme_mapping.clone() {
+        .Some(theme_mapping) => match theme_mapping.lookup(theme_name) {
+            .Some(mapping) => match mapping {
+                .Arr(arr) => arr,
+                .Str(s) => {
+                    let values: Vec<str> = []
+                    for _ in 0..compiled_regexes.len() {
+                        values.push(s.clone())
+                    }
+                    values
+                }
+            },
+            .None => fail Failure { message: "❌ [${app.name}]'s theme_mapping needs to be in a String-to-Array format." },
+        },
+        .None => {
+            let values: Vec<str> = []
+            for _ in 0..compiled_regexes.len() {
+                values.push(theme_name.clone())
+            }
+            values
+        }
+    }
+
+    for path in paths {
+        let clean_path = std.text.replace(path, "$$USER", user)
+        let content = std.sys.Fs.read_text(clean_path) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    std.sys.Stdio.eprintln("⚠️ Skipping missing config file: $clean_path")
+                    continue
+                }
+                fail Failure { message: "❌ Couldn't read the file [$clean_path]" }
+            }
+            std.Malformed { .. } => fail Failure { message: "❌ Couldn't read the file [$clean_path]" },
+        }
+
+        for i in 0..compiled_regexes.len() {
+            if i >= targets.len() {
+                fail Failure { message: "❌ [${app.name}]'s theme_mapping has fewer entries than its regex list." }
+            }
+            let replacement = std.text.replace(compiled_regexes[i].target, compiled_regexes[i].key, targets[i])
+            content = replace_all_regex(compiled_regexes[i].pattern, content, replacement)?
+        }
+
+        let fd = std.sys.Fs.open(clean_path, .Truncate) catch {
+            std.sys.IoError { .. } => fail Failure { message: "❌ Couldn't write to the file [$clean_path]" },
+        }
+        std.os.write_all(fd, content) catch {
+            err => {
+                std.sys.Fs.close_quiet(move fd)
+                fail Failure { message: "❌ Couldn't write to the file [$clean_path] because [${err.message()}]" }
+            }
+        }
+        std.os.close(move fd) catch {
+            err => fail Failure { message: "❌ Couldn't write to the file [$clean_path] because [${err.message()}]" },
+        }
+    }
+}
+
+priv fn list_or_empty(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+}
+
+priv fn set_folder_icon_color(theme_name: str, app: App) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Failure } {
+    let theme_mapping = match app.config.theme_mapping.clone() {
+        .Some(v) => v,
+        .None => fail Failure { message: "❌ Couldn't find [theme_mapping] in the app [${app.name}]" },
+    }
+    let mapped_theme = match theme_mapping.lookup(theme_name) {
+        .Some(mapping) => match mapping {
+            .Str(s) => s,
+            .Arr(_) => fail Failure { message: "❌ folder_icon's theme_mapping needs to be in a String-to-String format." },
+        },
+        .None => fail Failure { message: "❌ Couldn't find [$theme_name] among the theme_mapping in the app [${app.name}]" },
+    }
+    let icon_theme = match app.config.icon_theme.clone() {
+        .Some(v) => v,
+        .None => fail Failure { message: "❌ Couldn't find [icon_theme] in the app [${app.name}]" },
+    }
+
+    let data_home = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) => v,
+        .None => {
+            let home = match std.sys.Env.var("HOME") {
+                .Some(v) => v,
+                .None => fail Failure { message: "❌ HOME env variable not set" },
+            }
+            std.path.join(home, ".local/share")
+        }
+    }
+    let theme_dir = std.path.join(std.path.join(data_home, "icons"), icon_theme)
+    let _ = std.sys.Fs.list(theme_dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("⚠️ Skipping missing icon theme directory: $theme_dir")
+            return
+        }
+    }
+
+    let folder_marker = "folder-${mapped_theme}"
+    let user_marker = "user-${mapped_theme}"
+    let markers = [("folder", folder_marker), ("user", user_marker)]
+    let sizes = ["22x22", "24x24", "32x32", "48x48", "64x64"]
+    let applied: u64 = 0
+
+    for size in sizes {
+        let places = std.path.join(std.path.join(theme_dir, size), "places")
+        let entries = list_or_empty(places)
+        for entry in entries {
+            let name = entry.name.clone()
+            for m in markers {
+                let prefix = m.0
+                let marker = m.1
+                if !name.starts_with(marker) { continue }
+                let rest: view str = name[marker.len()..]
+                if !rest.starts_with(".") && !rest.starts_with("-") { continue }
+                let target_path = std.path.join(places, "${prefix}${rest}")
+                std.os.unlink_quiet(target_path)
+                std.os.symlink(name, target_path) catch {
+                    err => fail Failure { message: "❌ Couldn't link [$target_path] to [$name] because [${err.message()}]" },
+                }
+                applied += 1
+            }
+        }
+    }
+
+    if applied == 0 {
+        std.sys.Stdio.eprintln("⚠️ No icon files for color [$mapped_theme] in [$theme_dir]")
+    }
+}
+
+priv fn run() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.os.Libc } fails { Failure } {
+    let themes = parse_themes(THEMES_TOML)?
+    let theme = prompt_user(themes.view_of())?
+    let apps = parse_apps(APPS_TOML)?
+    let compiled_by_app = compile_all(apps.view_of())?
+
+    set_wallpapers(theme.wallpapers.view_of())?
+
+    for i in 0..apps.len() {
+        if apps[i].name == "folder_icon" {
+            set_folder_icon_color(theme.name, apps[i])?
+        } else {
+            set_apps_theme(theme.name, apps[i], compiled_by_app[i].view_of())?
+        }
+    }
+}

@@ -1,0 +1,13 @@
+namespace bloody_palette
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.os.Libc } {
+    try {
+        run()?
+        0
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        }
+    }
+}

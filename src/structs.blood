@@ -1,0 +1,44 @@
+namespace bloody_palette
+
+pub struct Failure {
+    pub message: str
+}
+
+pub struct Theme {
+    pub name: str
+    pub wallpapers: Vec<str>
+}
+
+pub struct ThemeEntry {
+    pub label: str
+    pub theme: Theme
+}
+
+pub struct RegexSpec {
+    pub expression: str
+    pub target: str
+    pub key: str
+}
+
+pub enum ThemeMappingType {
+    Arr(Vec<str>)
+    Str(str)
+}
+
+pub struct AppConfig {
+    pub paths: Option<Vec<str>>
+    pub regex: Option<Vec<RegexSpec>>
+    pub theme_mapping: Option<Map<str, ThemeMappingType>>
+    pub icon_theme: Option<str>
+}
+
+pub struct App {
+    pub name: str
+    pub config: AppConfig
+}
+
+pub struct CompiledRegex {
+    pub pattern: regex.Pike
+    pub target: str
+    pub key: str
+}
